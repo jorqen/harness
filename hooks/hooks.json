@@ -1,0 +1,53 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.agents/hooks/session-start.sh\"",
+            "timeout": 60,
+            "statusMessage": "Оснастка: контекст проекта"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.agents/hooks/post-edit.sh\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.agents/hooks/subagent-start.sh\"",
+            "timeout": 20,
+            "statusMessage": "Оснастка: контекст субагента"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.agents/hooks/pre-tool.sh\"",
+            "timeout": 920,
+            "statusMessage": "Проверка проекта перед инструментом"
+          }
+        ]
+      }
+    ]
+  }
+}

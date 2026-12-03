@@ -1,0 +1,10 @@
+#!/opt/homebrew/bin/python3
+"""Read the shared project context and original skill packages."""
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+from project_context import main
+
+raise SystemExit(main())

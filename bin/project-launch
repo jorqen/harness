@@ -1,0 +1,167 @@
+#!/opt/homebrew/bin/python3
+"""Run a project-local development service from .agents/launch.json."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+from typing import Any
+from urllib.parse import urlparse
+
+sys.dont_write_bytecode = True
+AGENTS_HOME = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(AGENTS_HOME / "hooks"))
+
+from helpers.config import ConfigurationError, load_json, runtime_environment
+from project_context import ProjectContextError, _git_roots, _real
+
+
+class LaunchError(ValueError):
+    """A project launch configuration cannot be used safely."""
+
+
+def active_root(cwd: str) -> Path:
+    try:
+        directory = _real(cwd)
+        if not directory.is_dir():
+            raise LaunchError(f"cwd is not a directory: {directory}")
+        active, _, _ = _git_roots(directory)
+        return active
+    except (OSError, RuntimeError, ProjectContextError) as error:
+        raise LaunchError(str(error)) from error
+
+
+def valid_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlparse(value)
+        return (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+                and parsed.port is not None and 1 <= parsed.port <= 65535
+                and parsed.username is None and parsed.password is None
+                and value == f"http://127.0.0.1:{parsed.port}")
+    except ValueError:
+        return False
+
+
+def validate_schema(data: Any, path: Path) -> list[dict[str, Any]]:
+    if not isinstance(data, dict) or set(data) != {"version", "servers"}:
+        raise LaunchError(f"{path}: schema must contain only version and servers")
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise LaunchError(f"{path}: unsupported version: {data['version']!r}")
+    servers = data["servers"]
+    if not isinstance(servers, list):
+        raise LaunchError(f"{path}: servers must be a list")
+    names: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for index, service in enumerate(servers):
+        label = f"{path}: servers[{index}]"
+        if not isinstance(service, dict) or set(service) != {"name", "command", "url"}:
+            raise LaunchError(f"{label}: each server must contain only name, command and url")
+        name, command, url = service["name"], service["command"], service["url"]
+        if not isinstance(name, str) or not name.strip():
+            raise LaunchError(f"{label}: name must be a non-empty string")
+        if name in names:
+            raise LaunchError(f"{path}: duplicate server name: {name}")
+        if (not isinstance(command, list) or not command
+                or not all(isinstance(item, str) and item for item in command)):
+            raise LaunchError(f"{label}: command must be a non-empty list of non-empty strings")
+        if not valid_url(url):
+            raise LaunchError(f"{label}: url must be http://127.0.0.1:port")
+        names.add(name)
+        result.append({"name": name, "command": command, "url": url})
+    return result
+
+
+def read_config(path: Path) -> list[dict[str, Any]]:
+    try:
+        data = load_json(path)
+    except ConfigurationError as error:
+        raise LaunchError(f"invalid launch configuration {path}: {error}") from error
+    return validate_schema(data, path)
+
+
+def load_services(root: Path) -> list[dict[str, Any]]:
+    path = root / ".agents" / "launch.json"
+    if not path.exists():
+        if path.is_symlink():
+            raise LaunchError(f"broken launch configuration symlink: {path}")
+        return []
+    try:
+        physical = path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise LaunchError(f"cannot resolve launch configuration {path}: {error}") from error
+    if physical != root and root not in physical.parents:
+        raise LaunchError(f"launch configuration escapes active root: {path}")
+    services = read_config(physical)
+    environment = runtime_environment()
+    for service in services:
+        if not executable_exists(service["command"][0], root, environment):
+            raise LaunchError(f"{path}: service {service['name']}: executable is unavailable: {service['command'][0]}")
+    return services
+
+
+def executable_exists(command: str, root: Path, environment: dict[str, str]) -> bool:
+    if os.path.sep in command:
+        path = Path(command)
+        candidate = path if path.is_absolute() else root / path
+        return candidate.is_file() and os.access(candidate, os.X_OK)
+    return shutil.which(command, path=environment["PATH"]) is not None
+
+
+def list_services(root: Path, services: list[dict[str, Any]]) -> None:
+    print(json.dumps({"active_root": str(root), "services": services}, ensure_ascii=False))
+
+
+def run_service(root: Path, services: list[dict[str, Any]], name: str) -> None:
+    service = next((item for item in services if item["name"] == name), None)
+    if service is None:
+        raise LaunchError(f"unknown service: {name}")
+    command = service["command"]
+    os.chdir(root)
+    try:
+        os.execvpe(command[0], command, runtime_environment())
+    except OSError as error:
+        raise LaunchError(f"service {name}: cannot execute {command[0]}: {error}") from error
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description=__doc__)
+    commands = result.add_subparsers(dest="action", required=True)
+    for action in ("list", "run"):
+        command = commands.add_parser(action)
+        command.add_argument("--cwd", required=True)
+        if action == "run":
+            command.add_argument("--name", required=True)
+    validate = commands.add_parser("validate")
+    validate.add_argument("--config", required=True)
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        arguments = parser().parse_args(argv)
+        if arguments.action == "validate":
+            read_config(Path(arguments.config).expanduser().resolve())
+            print(json.dumps({"errors": []}, ensure_ascii=False))
+            return 0
+        root = active_root(arguments.cwd)
+        services = load_services(root)
+        if arguments.action == "list":
+            list_services(root, services)
+        else:
+            run_service(root, services, arguments.name)
+        return 0
+    except LaunchError as error:
+        if "arguments" in locals() and arguments.action == "validate":
+            print(json.dumps({"errors": [str(error)]}, ensure_ascii=False))
+            return 1
+        print(f"project-launch: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

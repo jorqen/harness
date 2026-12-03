@@ -1,0 +1,4 @@
+interface:
+  display_name: "Beautify GitHub README"
+  short_description: "Make project READMEs clear, useful, and trustworthy"
+  default_prompt: "Use $beautify-github-readme to make this project README easier for a newcomer to understand and use. Add visuals only when they clarify the project or I request them."

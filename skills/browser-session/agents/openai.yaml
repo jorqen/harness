@@ -1,0 +1,6 @@
+interface:
+  display_name: "Браузер и Mac"
+  short_description: "Выбор API, браузерной сессии или управления Mac"
+  default_prompt: "Используй $browser-session, чтобы выбрать подходящий доступ к сайту или интерфейсу Mac, загрузить только нужные инструменты и проверить результат в рамках моей задачи."
+policy:
+  allow_implicit_invocation: true

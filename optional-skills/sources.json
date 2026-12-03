@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "installed_at": "2026-09-06",
+  "update_policy": "Pinned snapshots. Compare upstream changes and reapply local adaptations; do not overwrite or auto-update.",
+  "skills": [
+    {
+      "name": "beautify-github-readme",
+      "repository": "https://github.com/oil-oil/beautify-github-readme",
+      "commit": "55bdb1c05414cd7a0cf911d02e55ece79777206e",
+      "path": "skills/beautify-github-readme",
+      "license": "MIT",
+      "local_path": "optional-skills/beautify-github-readme",
+      "adapted": true
+    },
+    {
+      "name": "apple-design",
+      "repository": "https://github.com/emilkowalski/skills",
+      "commit": "d23d7f88a2e21c9e4b1418c7abe420f5c1052ba7",
+      "path": "skills/apple-design",
+      "license": "MIT",
+      "local_path": "optional-skills/apple-design",
+      "adapted": true
+    },
+    {
+      "name": "first-customer-finder",
+      "repository": "https://github.com/Kappaemme-git/codex-first-customer-finder-skill",
+      "commit": "943c455bdfc40da46265b01b3c1f41e4bb386f27",
+      "path": "first-customer-finder",
+      "license": "MIT",
+      "local_path": "optional-skills/first-customer-finder",
+      "adapted": true
+    },
+    {
+      "name": "product-acceptance",
+      "origin": "Matvey local workflow",
+      "local_path": "optional-skills/product-acceptance",
+      "created_at": "2026-10-27"
+    },
+    {
+      "name": "ui-quality",
+      "origin": "Matvey native workflow; source references in package",
+      "local_path": "optional-skills/ui-quality",
+      "created_at": "2026-10-27"
+    }
+  ]
+}

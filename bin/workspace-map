@@ -1,0 +1,238 @@
+#!/opt/homebrew/bin/python3
+"""Read-only directory indexes and instruction coverage, for either client."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+AGENTS_HOME = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(AGENTS_HOME / 'hooks'))
+from project_context import discover
+from helpers.config import excluded_path as _excluded
+
+# Do not traverse dependencies, generated outputs, credentials or live data.
+SKIP = frozenset({
+    '.git', 'node_modules', 'vendor', '.venv', 'venv', 'target', '__pycache__',
+    '.next', 'dist', 'build', '.build', 'Pods', '.cache', '.ruff_cache',
+    '.mypy_cache', '.pytest_cache', '.idea', '.vscode', 'coverage', 'test-results',
+    '.auth', '.kadr', '.jobs', 'secrets',
+})
+ENTRYPOINTS = ('AGENTS.md', 'README.md', 'SKILL.md', 'MODULES.md')
+MANIFESTS = ('Makefile', 'go.mod', 'Cargo.toml', 'pyproject.toml', 'package.json',
+             '.agents/launch.json')
+
+
+def visible(path):
+    return path.name not in SKIP and not path.name.startswith('bazel-')
+
+
+def entries(directory):
+    return sorted(directory.iterdir(), key=lambda item: item.name)
+
+
+def nonempty(path):
+    return path.is_file() and bool(path.read_text(encoding='utf-8').strip())
+
+
+def show(directory, agents_home=AGENTS_HOME):
+    catalog = discover(directory, agents_home)
+    context = catalog['context']
+    errors = list(catalog['errors'])
+    core = agents_home / 'AGENTS.md'
+    instructions = [str(core)]
+    if not nonempty(core):
+        errors.append(f'Missing or empty global instruction: {core}')
+    instructions.extend(item['path'] for item in context.get('instructions', []))
+    registry = agents_home / 'gates.json'
+    gate = None
+    gate_root = None
+    gate_profile_root = None
+    if registry.is_file():
+        profiles = json.loads(registry.read_text())['gates']
+        for candidate in (context.get('active_root'), context.get('canonical_root')):
+            if candidate in profiles:
+                gate = profiles[candidate]
+                gate_root = context['active_root']
+                gate_profile_root = candidate
+                break
+        if gate is None and not context.get('git_common_dir'):
+            for parent in directory.parents:
+                profile = profiles.get(str(parent))
+                if (profile and profile.get('kind') in {'workspace', 'files'}
+                        and not _excluded(directory.relative_to(parent).as_posix(), profile.get('exclude', []))):
+                    gate = profile
+                    gate_root = gate_profile_root = str(parent)
+                    break
+    children, skipped, source_files = [], [], []
+    for item in entries(directory):
+        if not visible(item):
+            skipped.append(item.name)
+            continue
+        if item.is_symlink():
+            children.append({'name': item.name, 'kind': 'symlink'})
+        elif item.is_dir():
+            children.append({'name': item.name + '/', 'kind': 'directory',
+                             'indexes': [name for name in ENTRYPOINTS if (item / name).is_file()]})
+        elif item.name in ENTRYPOINTS + MANIFESTS or item.suffix == '.md':
+            children.append({'name': item.name, 'kind': 'document' if item.suffix == '.md' else 'manifest'})
+        elif item.is_file() and item.name != '.DS_Store':
+            source_files.append(item.name)
+    return {'cwd': str(directory), 'instructions': list(dict.fromkeys(instructions)),
+            'context': context, 'children': children, 'skipped': skipped,
+            'source_files': source_files[:40], 'source_file_count': len(source_files),
+            'manifests': [str(directory / name) for name in MANIFESTS if (directory / name).is_file()],
+            'skills': [{key: item[key] for key in ('id', 'name', 'entry_path')} for item in catalog['skills']],
+            'gate': gate, 'gate_root': gate_root, 'gate_profile_root': gate_profile_root, 'errors': errors}
+
+
+def ignored_directories(repository, errors):
+    # --directory collapses only untracked directories, preserving tracked source
+    # even when a later ignore pattern matches its parent.
+    try:
+        result = subprocess.run(
+            ['/usr/bin/git', '-C', str(repository), 'ls-files', '--others', '--ignored',
+             '--exclude-standard', '--directory', '-z'],
+            capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        errors.append(f'Cannot read Git exclusions for {repository}: {error}')
+        return set()
+    if result.returncode:
+        errors.append(f'Cannot read Git exclusions for {repository}: '
+                      f'{os.fsdecode(result.stderr).strip()}')
+        return set()
+    return {repository / os.fsdecode(name[:-1]) for name in result.stdout.split(b'\0')
+            if name.endswith(b'/')}
+
+
+def audit(directory, agents_home=AGENTS_HOME):
+    """Visit every source directory; require an instruction at each repository root.
+
+    A reference-only subtree can be declared in its own AGENTS.md with the marker
+    `<!-- workspace-map: reference -->`; its nested checkouts inherit that entry.
+    Only instruction metadata is read. Directory symlinks are not traversed;
+    instruction symlinks use the existing loader's scope validation.
+    """
+    errors, boundaries, instructions, skipped = [], [], [], []
+    coverage = {}
+    references = set()
+    visited = 0
+    enclosing_repository = next((parent for parent in directory.parents
+                                 if (parent / '.git').exists()), None)
+    exclusions = {directory.parent: ignored_directories(enclosing_repository, errors)
+                  if enclosing_repository else set()}
+
+    def onerror(error):
+        errors.append(str(error))
+
+    for current, dirs, files in os.walk(directory, followlinks=False, onerror=onerror):
+        root = Path(current)
+        visited += 1
+        names = set(files)
+        local = root / 'AGENTS.md'
+        inherited = coverage.get(root.parent)
+        reference = root.parent in references
+        if 'AGENTS.md' in names:
+            link_errors = discover(root, agents_home)['errors'] if local.is_symlink() else []
+            if link_errors:
+                errors.extend(link_errors)
+            elif not nonempty(local):
+                errors.append(f'Empty instruction: {local}')
+            else:
+                inherited = str(local)
+                instructions.append(str(local))
+                reference = reference or '<!-- workspace-map: reference -->' in local.read_text()
+        if reference:
+            references.add(root)
+        coverage[root] = inherited
+        for name in ('AGENTS.MD', 'AGENTS.override.md', 'CLAUDE.md'):
+            if name in names:
+                errors.append(f'Legacy instruction: {root / name}')
+        is_repo = '.git' in files or '.git' in dirs
+        excluded = (ignored_directories(root, errors) if is_repo
+                    else exclusions.get(root.parent, set()))
+        exclusions[root] = excluded
+        is_boundary = root == directory or is_repo or (root.parent == directory and not root.name.startswith('.'))
+        if is_boundary:
+            record = {'path': str(root), 'kind': 'reference' if reference else 'repository' if is_repo else 'directory',
+                      'instruction': inherited}
+            boundaries.append(record)
+            if not inherited or (is_repo and not reference and 'AGENTS.md' not in names):
+                errors.append(f'Missing boundary instruction: {root / "AGENTS.md"}')
+        kept = []
+        for name in sorted(dirs):
+            child = root / name
+            if not visible(child) or child.is_symlink() or child in excluded:
+                skipped.append(str(child))
+            else:
+                kept.append(name)
+        dirs[:] = kept
+    return {'cwd': str(directory), 'directories': visited,
+            'covered_directories': sum(value is not None for value in coverage.values()),
+            'boundaries': boundaries, 'instructions': instructions, 'skipped': skipped, 'errors': errors}
+
+
+def render(report):
+    lines = [f"Directory: {report['cwd']}"]
+    if 'boundaries' in report:
+        lines.append(f"Coverage: {report['covered_directories']}/{report['directories']} source directories")
+        for item in report['boundaries']:
+            lines.append(f"- {item['path']} [{item['kind']}] -> {item['instruction'] or 'MISSING'}")
+        lines.append(f"Skipped dependency/generated/private directories: {len(report['skipped'])}")
+    else:
+        lines.append('Read applicable instructions in order:')
+        lines.extend('- ' + name for name in report['instructions'])
+        context = report['context']
+        lines.extend(['Active root: ' + context.get('active_root', 'unknown'),
+                      'Canonical root: ' + context.get('canonical_root', 'unknown'),
+                      'Directory index (source files: use rg --files):'])
+        for item in report['children']:
+            indexes = ', '.join(item.get('indexes', []))
+            lines.append(f"- {item['name']} [{item['kind']}]" + (f" — {indexes}" if indexes else ''))
+        if report['source_files']:
+            lines.append('Files: ' + ', '.join(report['source_files']))
+        if report['source_file_count'] > len(report['source_files']):
+            lines.append(f"Showing {len(report['source_files'])}/{report['source_file_count']} files; use rg --files for the full list.")
+        if report['skipped']:
+            lines.append('Not traversed: ' + ', '.join(report['skipped']))
+        lines.append('Skills:')
+        lines.extend(f"- {item['id']}: {item['entry_path']}" for item in report['skills'])
+        if report['gate']:
+            lines.append('Check root (--root): ' + report['gate_root'])
+            if report['gate_profile_root'] != report['gate_root']:
+                lines.append('Profile source: ' + report['gate_profile_root'])
+            lines.append('Registered check (not executed; run through verify-change): ' + report['gate']['command'])
+        else:
+            lines.append('No applicable gate profile; inspect the project instructions before selecting checks.')
+    if report['errors']:
+        lines.append('ERRORS:')
+        lines.extend('- ' + error for error in report['errors'])
+    return '\n'.join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=('show', 'audit'))
+    parser.add_argument('--cwd', type=Path, default=Path.cwd())
+    parser.add_argument('--agents-home', type=Path, default=AGENTS_HOME)
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args()
+    try:
+        directory = args.cwd.expanduser().resolve(strict=True)
+        if not directory.is_dir():
+            raise ValueError(f'Not a directory: {directory}')
+        report = (show if args.command == 'show' else audit)(directory, args.agents_home.resolve())
+        print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render(report))
+        return 1 if report['errors'] else 0
+    except (OSError, ValueError, KeyError) as error:
+        print(f'workspace-map: {error}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

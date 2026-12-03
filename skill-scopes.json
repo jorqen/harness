@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "scopes": [
+    {
+      "cwd": "/Users/matvey/Projects",
+      "skills": [
+        "first-customer-finder",
+        "beautify-github-readme",
+        "product-acceptance",
+        "ui-quality"
+      ]
+    },
+    {
+      "git_common_dir": "/Users/matvey/Projects/LyricFlow/.git",
+      "skills": [
+        "first-customer-finder",
+        "beautify-github-readme",
+        "product-acceptance",
+        "ui-quality"
+      ]
+    },
+    {
+      "git_common_dir": "/Users/matvey/Projects/ai-interview/.git",
+      "skills": [
+        "first-customer-finder",
+        "beautify-github-readme",
+        "apple-design",
+        "product-acceptance",
+        "ui-quality"
+      ]
+    },
+    {
+      "git_common_dir": "/Users/matvey/Projects/kadr/.git",
+      "skills": [
+        "first-customer-finder",
+        "beautify-github-readme",
+        "product-acceptance",
+        "ui-quality"
+      ]
+    },
+    {
+      "git_common_dir": "/Users/matvey/Projects/jorqen/.git",
+      "skills": [
+        "beautify-github-readme"
+      ]
+    },
+    {
+      "git_common_dir": "/Users/matvey/Projects/algo/.git",
+      "skills": [
+        "beautify-github-readme"
+      ]
+    }
+  ]
+}

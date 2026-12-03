@@ -1,0 +1,982 @@
+#!/usr/bin/env python3
+"""HTTP-доступ через существующую браузерную сессию Matvey, без DevTools.
+
+Достаёт куки из браузера в Netscape cookie-jar для `curl -b <jar>`. Значения кук
+НИКОГДА не печатаются — только имена хостов и счётчики. Расшифровка Chromium — через
+macOS CommonCrypto без передачи ключа через argv; на других ОС — openssl CLI.
+
+Расшифровка Chromium-кук проверена на macOS (Keychain Safe Storage). Firefox работает
+на любой ОС (куки в cookies.sqlite лежат открыто). Windows-Chrome с версии 127
+шифрует App-Bound Encryption — не поддержано, честный отказ вместо тихого пустого jar.
+
+Использование:
+    browser-session <jar> хост [хост ...] куки указанных хостов в jar (хотя бы один обязателен)
+    browser-session --bearer-auth FILE HOST  curl-config с Bearer-заголовком из localStorage
+    browser-session --list [хост ...]     какие хосты есть (без значений)
+Опции: --browser <имя>  конкретный браузер (yandex|chrome|edge|brave|chromium|firefox)
+       --from-export F  Netscape или Cookie-Editor JSON вместо чтения браузерной БД
+       --check-keychain  проверить фоновый доступ Яндекса без диалога
+       --authorize-keychain  разово запросить системное разрешение macOS (явный запуск)
+       --sub            захватывать поддомены (по умолчанию хост — точное совпадение)
+       --all            включая протухшие (по умолчанию отбрасываются)
+       -h, --help       эта справка
+
+Приёмы взяты из yt-dlp/browser_cookie3/pycookiecheat (разведка 26.08.2026):
+meta.version>=24 → проверка 32 байт SHA256(host); профиль по свежести; SQLite backup;
+отбрасывание протухших; явный отказ на Windows-ABE вместо silent-fail.
+"""
+import ctypes
+import argparse
+import hashlib, json, os, sqlite3, subprocess, sys, tempfile, time, glob
+from contextlib import contextmanager
+from pathlib import Path
+from urllib import error as http_error
+from urllib import request as http_request
+from urllib.parse import quote
+
+# Chromium-профили: (Safe Storage service, корень браузера)
+CHROMIUM = {
+    "yandex":   ("Yandex Safe Storage",        "~/Library/Application Support/Yandex/YandexBrowser"),
+    "chrome":   ("Chrome Safe Storage",         "~/Library/Application Support/Google/Chrome"),
+    "edge":     ("Microsoft Edge Safe Storage", "~/Library/Application Support/Microsoft Edge"),
+    "brave":    ("Brave Safe Storage",          "~/Library/Application Support/BraveSoftware/Brave-Browser"),
+    "chromium": ("Chromium Safe Storage",       "~/Library/Application Support/Chromium"),
+}
+KEYCHAIN_HELPER = Path(__file__).resolve().with_name("browser-session-keychain")
+
+FIREFOX_ROOTS = ["~/Library/Application Support/Firefox/Profiles",
+                 "~/.mozilla/firefox"]  # macOS, Linux
+
+
+class SessionError(RuntimeError):
+    """An export failure; messages contain diagnostics, never cookie values."""
+
+
+class KeychainError(SessionError):
+    def __init__(self, operation, status):
+        names = {-25293: "errSecAuthFailed", -25300: "errSecItemNotFound",
+                 -25308: "errSecInteractionNotAllowed"}
+        self.status = status
+        super().__init__(f"Keychain {operation}: OSStatus {status} "
+                         f"({names.get(status, 'Security framework error')}); "
+                         "сессия сайта не проверялась. Проверь --check-keychain; "
+                         "для разовой настройки есть --authorize-keychain. UI браузера не запускается.")
+
+
+def _newest(paths):
+    paths = [p for p in paths if os.path.exists(p)]
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+def chromium_cookie_db(root):
+    """Самая свежая база Cookies среди профилей браузера."""
+    root = os.path.expanduser(root)
+    cands = []
+    for prof in ["Default"] + glob.glob(os.path.join(root, "Profile *")):
+        prof = prof if os.path.isabs(prof) else os.path.join(root, prof)
+        for sub in ("Cookies", "Network/Cookies"):
+            cands.append(os.path.join(prof, sub))
+    return _newest(cands)
+
+
+BEARER_ALPHABET = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-+/="
+)
+
+
+def chromium_local_storage_logs(root):
+    database = chromium_cookie_db(root)
+    if not database:
+        raise SessionError("Chromium: профиль с cookies не найден")
+    profile = os.path.dirname(database)
+    if os.path.basename(profile) == "Network":
+        profile = os.path.dirname(profile)
+    logs = glob.glob(os.path.join(profile, "Local Storage", "leveldb", "*.log"))
+    if not logs:
+        raise SessionError("LevelDB write-ahead logs не найдены; compacted .ldb не поддерживается")
+    return sorted(logs, key=os.path.getmtime)
+
+
+def read_varint(data, offset, limit=None):
+    value, shift = 0, 0
+    limit = len(data) if limit is None else min(limit, len(data))
+    for _ in range(5):
+        if offset >= limit:
+            raise SessionError("повреждённый varint в LevelDB log")
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, offset
+        shift += 7
+    raise SessionError("слишком длинный varint в LevelDB log")
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def masked_crc32c(data):
+    crc = crc32c(data)
+    return ((((crc >> 15) | (crc << 17)) & 0xFFFFFFFF) + 0xA282EAD8) & 0xFFFFFFFF
+
+
+def iter_leveldb_batches(path):
+    with open(path, "rb") as source:
+        data = source.read()
+    offset, fragments = 0, bytearray()
+    while offset < len(data):
+        block_end = min((offset // 32768 + 1) * 32768, len(data))
+        block_remaining = block_end - offset
+        if block_remaining < 7:
+            if block_end < len(data) and any(data[offset:block_end]):
+                raise SessionError("повреждённый хвост LevelDB block")
+            offset = block_end
+            continue
+        expected_crc = int.from_bytes(data[offset:offset + 4], "little")
+        length = int.from_bytes(data[offset + 4:offset + 6], "little")
+        record_type = data[offset + 6]
+        if length == 0 and record_type == 0:
+            offset = block_end
+            continue
+        offset += 7
+        if length > block_end - offset:
+            if block_end == len(data):
+                break
+            raise SessionError("повреждённая длина LevelDB record")
+        payload = data[offset:offset + length]
+        offset += length
+        if masked_crc32c(bytes([record_type]) + payload) != expected_crc:
+            raise SessionError("не совпадает CRC32C LevelDB record")
+        if record_type == 1:
+            if fragments:
+                raise SessionError("неожиданная полная LevelDB record")
+            yield payload
+        elif record_type == 2:
+            if fragments:
+                raise SessionError("неожиданная первая LevelDB record")
+            fragments = bytearray(payload)
+        elif record_type == 3:
+            if not fragments:
+                raise SessionError("неожиданная средняя LevelDB record")
+            fragments.extend(payload)
+        elif record_type == 4:
+            if not fragments:
+                raise SessionError("неожиданная последняя LevelDB record")
+            fragments.extend(payload)
+            yield bytes(fragments)
+            fragments.clear()
+        else:
+            raise SessionError("неподдерживаемый тип LevelDB record")
+
+
+def parse_write_batch(payload):
+    if len(payload) < 12:
+        raise SessionError("повреждённый LevelDB WriteBatch")
+    sequence = int.from_bytes(payload[:8], "little")
+    count = int.from_bytes(payload[8:12], "little")
+    offset, entries = 12, []
+    for _ in range(count):
+        if offset >= len(payload):
+            raise SessionError("незавершённый LevelDB WriteBatch")
+        tag = payload[offset]
+        offset += 1
+        if tag not in (0, 1):
+            raise SessionError("неподдерживаемый тип записи LevelDB")
+        key_length, offset = read_varint(payload, offset)
+        if key_length > len(payload) - offset:
+            raise SessionError("повреждённый ключ LevelDB")
+        key = payload[offset:offset + key_length]
+        offset += key_length
+        value = None
+        if tag == 1:
+            value_length, offset = read_varint(payload, offset)
+            if value_length > len(payload) - offset:
+                raise SessionError("повреждённое значение LevelDB")
+            value = payload[offset:offset + value_length]
+            offset += value_length
+        entries.append((tag, key, value))
+    if offset != len(payload):
+        raise SessionError("лишние данные в LevelDB WriteBatch")
+    return sequence, entries
+
+
+def decode_local_storage_value(value):
+    if not value:
+        raise SessionError("пустое значение localStorage")
+    try:
+        if value[0] == 0:
+            return value[1:].decode("utf-16le")
+        if value[0] == 1:
+            return value[1:].decode("latin-1")
+    except UnicodeDecodeError:
+        raise SessionError("некорректная кодировка localStorage") from None
+    raise SessionError("неподдерживаемая кодировка localStorage")
+
+
+def valid_bearer_token(token):
+    return isinstance(token, str) and bool(token) and all(char in BEARER_ALPHABET for char in token)
+
+
+def snappy_decompress(data):
+    expected, offset = read_varint(data, 0)
+    if expected > 256 * 1024 * 1024:
+        raise SessionError("слишком большой Snappy block")
+    output = bytearray()
+    while offset < len(data):
+        tag = data[offset]
+        offset += 1
+        kind = tag & 3
+        if kind == 0:
+            code = tag >> 2
+            if code < 60:
+                length = code + 1
+            else:
+                size = code - 59
+                if size > len(data) - offset:
+                    raise SessionError("повреждённая длина Snappy literal")
+                length = int.from_bytes(data[offset:offset + size], "little") + 1
+                offset += size
+            if length > len(data) - offset:
+                raise SessionError("незавершённый Snappy literal")
+            output.extend(data[offset:offset + length])
+            offset += length
+        else:
+            if kind == 1:
+                length = 4 + ((tag >> 2) & 7)
+                if offset >= len(data):
+                    raise SessionError("незавершённый Snappy copy")
+                copy_offset = ((tag & 0xE0) << 3) | data[offset]
+                offset += 1
+            else:
+                length = (tag >> 2) + 1
+                size = 2 if kind == 2 else 4
+                if size > len(data) - offset:
+                    raise SessionError("незавершённый Snappy copy")
+                copy_offset = int.from_bytes(data[offset:offset + size], "little")
+                offset += size
+            if copy_offset == 0 or copy_offset > len(output):
+                raise SessionError("некорректный Snappy offset")
+            for _ in range(length):
+                output.append(output[-copy_offset])
+        if len(output) > expected:
+            raise SessionError("Snappy block превышает ожидаемую длину")
+    if len(output) != expected:
+        raise SessionError("некорректная длина Snappy block")
+    return bytes(output)
+
+
+def read_block_entries(data):
+    if len(data) < 4:
+        raise SessionError("повреждённый LevelDB block")
+    restart_count = int.from_bytes(data[-4:], "little")
+    restart_size = 4 + restart_count * 4
+    if restart_size > len(data):
+        raise SessionError("повреждённые restart points LevelDB")
+    end = len(data) - restart_size
+    restart_data = data[end:len(data) - 4]
+    restarts = [int.from_bytes(restart_data[index:index + 4], "little")
+                for index in range(0, len(restart_data), 4)]
+    if restart_count == 0 and end:
+        raise SessionError("отсутствуют restart points LevelDB")
+    if restarts and (restarts[0] != 0 or any(offset >= end for offset in restarts)
+                     or restarts != sorted(set(restarts))):
+        raise SessionError("некорректные restart offsets LevelDB")
+    offset, key = 0, b""
+    while offset < end:
+        shared, offset = read_varint(data, offset, end)
+        unshared, offset = read_varint(data, offset, end)
+        value_length, offset = read_varint(data, offset, end)
+        if shared > len(key) or unshared > end - offset or value_length > end - offset - unshared:
+            raise SessionError("повреждённая запись LevelDB block")
+        key = key[:shared] + data[offset:offset + unshared]
+        offset += unshared
+        value = data[offset:offset + value_length]
+        offset += value_length
+        yield key, value
+
+
+def read_sstable_block(data, offset, size):
+    if offset > len(data) or size > len(data) - offset - 5:
+        raise SessionError("некорректный BlockHandle LevelDB")
+    body = data[offset:offset + size]
+    compression = data[offset + size]
+    if compression == 0:
+        return body
+    if compression == 1:
+        return snappy_decompress(body)
+    raise SessionError("неподдерживаемое сжатие LevelDB block")
+
+
+def iter_sstable_entries(path):
+    with open(path, "rb") as source:
+        data = source.read()
+    if len(data) < 48 or data[-8:] != b"\x57\xfb\x80\x8b\x24\x75\x47\xdb":
+        raise SessionError("некорректный LevelDB footer")
+    footer = len(data) - 48
+    footer_limit = footer + 40
+    _, cursor = read_varint(data, footer, footer_limit)
+    _, cursor = read_varint(data, cursor, footer_limit)
+    index_offset, cursor = read_varint(data, cursor, footer_limit)
+    index_size, _ = read_varint(data, cursor, footer_limit)
+    index = read_sstable_block(data, index_offset, index_size)
+    for _, handle in read_block_entries(index):
+        block_offset, cursor = read_varint(handle, 0)
+        block_size, cursor = read_varint(handle, cursor)
+        if cursor != len(handle):
+            raise SessionError("лишние данные в BlockHandle LevelDB")
+        block = read_sstable_block(data, block_offset, block_size)
+        for internal_key, value in read_block_entries(block):
+            if len(internal_key) < 8:
+                raise SessionError("повреждённый internal key LevelDB")
+            tag = int.from_bytes(internal_key[-8:], "little")
+            value_type = tag & 255
+            if value_type not in (0, 1):
+                raise SessionError("неподдерживаемый internal value type LevelDB")
+            yield tag >> 8, value_type, internal_key[:-8], value
+
+
+def chromium_local_storage_tables(root):
+    database = chromium_cookie_db(root)
+    if not database:
+        raise SessionError("Chromium: профиль с cookies не найден")
+    profile = os.path.dirname(database)
+    if os.path.basename(profile) == "Network":
+        profile = os.path.dirname(profile)
+    tables = glob.glob(os.path.join(profile, "Local Storage", "leveldb", "*.ldb"))
+    tables += glob.glob(os.path.join(profile, "Local Storage", "leveldb", "*.sst"))
+    return sorted(tables, key=os.path.getmtime)
+
+
+class BearerTokenMissing(SessionError):
+    pass
+
+
+def read_local_storage_values(root, host, names):
+    expected = {
+        b"_https://" + host.encode("utf-8") + b"\x00\x01" + name.encode("ascii"): name
+        for name in names
+    }
+    latest = {}
+    for log in chromium_local_storage_logs(root):
+        try:
+            batches = list(iter_leveldb_batches(log))
+        except FileNotFoundError:
+            continue
+        for payload in batches:
+            sequence, entries = parse_write_batch(payload)
+            for tag, key, value in entries:
+                name = expected.get(key)
+                if name is None or sequence < latest.get(name, (-1, None))[0]:
+                    continue
+                latest[name] = (sequence, decode_local_storage_value(value) if tag == 1 else None)
+    for table in chromium_local_storage_tables(root):
+        try:
+            entries = list(iter_sstable_entries(table))
+        except FileNotFoundError:
+            continue
+        for sequence, tag, key, value in entries:
+            name = expected.get(key)
+            if name is None or sequence < latest.get(name, (-1, None))[0]:
+                continue
+            latest[name] = (sequence, decode_local_storage_value(value) if tag == 1 else None)
+    return {name: latest.get(name, (-1, None)) for name in names}
+
+
+DEFAULT_TOKEN_EXPIRIES = {
+    "access_token": "expires_in",
+    "token": "expires_in",
+    "elk::idp::access_token": "elk::idp::expires_in",
+}
+
+TOKEN_EXPIRIES_BY_HOST = {
+    "lkip2.nalog.ru": {
+        "access_token": "expires_in",
+        "token": "expires_in",
+    },
+    "lkfl2.nalog.ru": {
+        "token": None,
+    },
+}
+
+
+def read_bearer_token(root, host, now=None):
+    token_expiries = TOKEN_EXPIRIES_BY_HOST.get(host, DEFAULT_TOKEN_EXPIRIES)
+    names = set(token_expiries) | {name for name in token_expiries.values() if name}
+    values = read_local_storage_values(root, host, names)
+    current_time = time.time() * 1000 if now is None else now
+    candidates = []
+    for token_name, expiry_name in token_expiries.items():
+        token = values[token_name][1]
+        if token is None or not valid_bearer_token(token):
+            continue
+        if expiry_name is None:
+            candidates.append((values[token_name][0], token))
+            continue
+        expiry = values[expiry_name][1]
+        if expiry is None:
+            continue
+        try:
+            expires_at = int(expiry)
+        except ValueError:
+            continue
+        if expires_at > current_time:
+            candidates.append((values[token_name][0], token))
+    if not candidates:
+        raise BearerTokenMissing(f"действующий Bearer token для {host} не найден или истёк")
+    return max(candidates, key=lambda candidate: candidate[0])[1]
+
+
+def nalog_refresh_payload(values):
+    metadata = [values["inn"][1], values["loginType"][1]]
+    if any(not isinstance(value, str) or any(char in value for char in "\r\n\0") for value in metadata):
+        raise SessionError("некорректные параметры входа ФНС; значения не выводятся")
+    return {
+        "grant_type": "refresh_token",
+        "refresh_token": values["refresh_token"][1],
+        "inn": values["inn"][1],
+        "loginType": values["loginType"][1],
+        "is_mf_request": False,
+    }
+
+
+REFRESH_PROFILES = {
+    "lkip2.nalog.ru": {
+        "endpoint": "https://lkip2.nalog.ru/api/v1/token",
+        "keys": ("token", "refresh_token", "inn", "loginType"),
+        "payload": nalog_refresh_payload,
+    },
+}
+
+
+def refresh_bearer_token(browser, host, endpoint=None):
+    profile = REFRESH_PROFILES.get(host)
+    if profile is None:
+        raise SessionError(f"refresh token для {host} не настроен")
+    values = read_local_storage_values(CHROMIUM[browser][1], host, profile["keys"])
+    refresh_token = values["refresh_token"][1]
+    if not valid_bearer_token(refresh_token):
+        raise SessionError(f"refresh token для {host} не найден; значение не выводится")
+    payload = profile["payload"](values)
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = values.get("token", (-1, None))[1]
+    if valid_bearer_token(token):
+        headers["Authorization"] = "Bearer " + token
+    request = http_request.Request(
+        endpoint or profile["endpoint"],
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with http_request.urlopen(request, timeout=30) as response:
+            body = response.read()
+    except http_error.HTTPError as error:
+        error.close()
+        raise SessionError(f"обновление токена {host}: HTTP {error.code}; значения не выводятся") from None
+    except (http_error.URLError, TimeoutError, OSError):
+        raise SessionError(f"обновление токена {host} не завершено; значения не выводятся") from None
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeError):
+        raise SessionError("некорректный ответ обновления токена") from None
+    if isinstance(data, dict) and isinstance(data.get("response"), dict):
+        data = data["response"]
+    if not isinstance(data, dict):
+        raise SessionError("некорректный ответ обновления токена")
+    token = data.get("access_token") or data.get("token")
+    expires_in = data.get("expires_in")
+    if not valid_bearer_token(token) or isinstance(expires_in, bool) \
+            or not isinstance(expires_in, (int, float, str)) \
+            or not str(expires_in).isdigit() or int(expires_in) <= 0:
+        raise SessionError("ответ сервиса не содержит действующий access token; значения не выводятся")
+    return token
+
+
+def write_bearer_config(path, token):
+    if not valid_bearer_token(token):
+        raise SessionError("некорректный Bearer token; значение не выводится")
+    if os.path.islink(path):
+        raise SessionError("curl-config не должен быть символической ссылкой")
+    fd, temporary = tempfile.mkstemp(
+        prefix=".browser-session-", suffix=".curl-config",
+        dir=os.path.dirname(os.path.abspath(path)),
+    )
+    try:
+        with os.fdopen(fd, "w") as output:
+            output.write(f'header = "Authorization: Bearer {token}"\n')
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def firefox_cookie_db():
+    for root in FIREFOX_ROOTS:
+        root = os.path.expanduser(root)
+        hit = _newest(glob.glob(os.path.join(root, "*", "cookies.sqlite")))
+        if hit:
+            return hit
+    return None
+
+
+def keychain_password(service):
+    """Read an already accessible macOS item without opening a Keychain dialog."""
+    if sys.platform != "darwin":
+        raise SessionError("расшифровка Chromium поддержана на macOS; используй --from-export или Firefox")
+    try:
+        security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        security.SecKeychainGetUserInteractionAllowed.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+        security.SecKeychainSetUserInteractionAllowed.argtypes = [ctypes.c_ubyte]
+        security.SecKeychainFindGenericPassword.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32,
+            ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ]
+        security.SecKeychainItemFreeContent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    except (OSError, AttributeError):
+        raise SessionError("macOS Security framework недоступен; используй --from-export") from None
+    previous = ctypes.c_ubyte()
+    status = security.SecKeychainGetUserInteractionAllowed(ctypes.byref(previous))
+    if status != 0:
+        raise KeychainError("get interaction", status)
+    status = security.SecKeychainSetUserInteractionAllowed(False)
+    if status != 0:
+        raise KeychainError("disable interaction", status)
+    length, password = ctypes.c_uint32(), ctypes.c_void_p()
+    encoded = service.encode("utf-8")
+    try:
+        status = security.SecKeychainFindGenericPassword(
+            None, len(encoded), encoded, 0, None,
+            ctypes.byref(length), ctypes.byref(password), None,
+        )
+        if status != 0 or not password.value:
+            raise KeychainError("read Safe Storage", status)
+        return ctypes.string_at(password, length.value)
+    finally:
+        if password.value:
+            security.SecKeychainItemFreeContent(None, password)
+        security.SecKeychainSetUserInteractionAllowed(previous.value)
+
+
+def native_keychain_error(result):
+    # Native stderr is a fixed schema; never echo subprocess output or key bytes.
+    try:
+        metadata = json.loads(result.stderr)
+    except (ValueError, UnicodeError):
+        metadata = {}
+    status = metadata.get("osstatus") if isinstance(metadata, dict) else None
+    if type(status) is int and status != 0:
+        return KeychainError("native Safe Storage", status)
+    return SessionError(f"native Keychain helper: отказ протокола/операции (exit {result.returncode}); секреты не выводятся")
+
+
+def native_keychain_control(authorize=False):
+    if not KEYCHAIN_HELPER.is_file():
+        raise SessionError("native Keychain helper не установлен; см. browser-session/references/keychain.md")
+    result = subprocess.run([str(KEYCHAIN_HELPER), "--authorize" if authorize else "--probe"],
+                            capture_output=True, timeout=300 if authorize else 10)
+    if result.returncode:
+        raise native_keychain_error(result)
+    try:
+        metadata = json.loads(result.stdout)
+    except (ValueError, UnicodeError):
+        raise SessionError("native Keychain helper вернул некорректный статус") from None
+    if not isinstance(metadata, dict) or metadata.get("ok") is not True \
+            or metadata.get("osstatus") != 0 \
+            or metadata.get("noninteractive") is not (not authorize):
+        raise SessionError("native Keychain helper не подтвердил требуемый режим")
+    return {"ok": True, "osstatus": 0, "noninteractive": not authorize, "backend": "native-yandex"}
+
+
+def native_cookie_key():
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+        try:
+            result = subprocess.run([str(KEYCHAIN_HELPER), "--key-fd", str(writer.fileno())],
+                                    pass_fds=(writer.fileno(),), capture_output=True, timeout=10)
+        finally:
+            writer.close()
+        if result.returncode:
+            raise native_keychain_error(result)
+        key = reader.read(17)
+        if len(key) != 16 or result.stdout or result.stderr:
+            raise SessionError("native Keychain helper вернул некорректный ключ/протокол; секреты не выводятся")
+        return key
+
+
+def aes_key(service):
+    if service == CHROMIUM["yandex"][0] and KEYCHAIN_HELPER.is_file():
+        return native_cookie_key()
+    password = keychain_password(service)
+    return hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1003, 16)
+
+
+def decrypt_commoncrypto(ciphertext, key):
+    """AES-CBC without placing the derived cookie key in a child process argv."""
+    if len(key) != 16 or not ciphertext or len(ciphertext) % 16:
+        raise SessionError("некорректный AES-CBC блок cookies; исходный jar сохранён")
+    crypto = ctypes.CDLL("/usr/lib/system/libcommonCrypto.dylib")
+    crypto.CCCrypt.argtypes = [
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    crypto.CCCrypt.restype = ctypes.c_int32
+    key_buffer = ctypes.create_string_buffer(key, len(key))
+    iv = ctypes.create_string_buffer(b" " * 16, 16)
+    encrypted = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+    output = ctypes.create_string_buffer(len(ciphertext))
+    moved = ctypes.c_size_t()
+    try:
+        status = crypto.CCCrypt(1, 0, 0, key_buffer, len(key), iv,
+                                encrypted, len(ciphertext), output, len(ciphertext),
+                                ctypes.byref(moved))
+        if status != 0:
+            raise SessionError(f"CommonCrypto отказ {status}; исходный jar сохранён")
+        return output.raw[:moved.value]
+    finally:
+        ctypes.memset(key_buffer, 0, len(key))
+        ctypes.memset(output, 0, len(output))
+
+
+def decrypt(blob, key, strip32, host=""):
+    """v10-блоб → строка. strip32: срезать 32-байтный SHA256(host) префикс (схема БД >=24)."""
+    if blob[:3] == b"v20":
+        raise SessionError("App-Bound Encryption не поддержано; используй штатный экспорт браузера")
+    if blob[:3] != b"v10":
+        raise SessionError("неподдерживаемый формат шифрования cookies; используй --from-export")
+    if sys.platform == "darwin":
+        d = decrypt_commoncrypto(blob[3:], key)
+    else:
+        r = subprocess.run(["openssl", "enc", "-aes-128-cbc", "-d", "-K", key.hex(),
+                            "-iv", (b" " * 16).hex(), "-nopad"], input=blob[3:], capture_output=True,
+                           timeout=10)
+        d = r.stdout if r.returncode == 0 else b""
+    if not d:
+        raise SessionError("не удалось расшифровать cookies; исходный jar сохранён")
+    pad = d[-1]
+    if not 1 <= pad <= 16 or d[-pad:] != bytes([pad]) * pad:
+        raise SessionError("некорректный padding cookies; исходный jar сохранён")
+    d = d[:-pad]
+    if strip32:
+        if d[:32] != hashlib.sha256(host.encode("utf-8")).digest():
+            raise SessionError("не совпадает SHA256 хоста cookies; исходный jar сохранён")
+        d = d[32:]
+    try:
+        return d.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SessionError("cookies содержат некорректный UTF-8; исходный jar сохранён") from None
+
+
+def ro_connect(path):
+    """Вернуть read-only connection к согласованному временному SQLite snapshot.
+
+    ``immutable=1`` нельзя применять к живой Chromium БД: он игнорирует WAL, и
+    ошибка либо устаревшие данные проявляются только при первом SELECT. SQLite
+    online backup берёт согласованный snapshot через исходное ``mode=ro``
+    соединение, не изменяя browser DB; запись происходит только во временный файл.
+    """
+    fd, tmp = tempfile.mkstemp(prefix="browser-session-", suffix=".sqlite")
+    os.close(fd)
+    try:
+        source_uri = f"file:{quote(os.path.abspath(path))}?mode=ro"
+        source = sqlite3.connect(source_uri, uri=True)
+        destination = sqlite3.connect(tmp)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+        # The backup is complete and has no sidecar WAL, so immutable is safe
+        # here (unlike on the live browser database).  It also avoids a
+        # SQLite 3.51 URI read-only regression after an immutable WAL reader.
+        return sqlite3.connect(
+            f"file:{quote(tmp)}?mode=ro&immutable=1", uri=True
+        ), tmp
+    except Exception:
+        os.unlink(tmp)
+        raise
+
+
+
+@contextmanager
+def cookie_snapshot(path):
+    connection, temporary = ro_connect(path)
+    try:
+        yield connection
+    finally:
+        connection.close()
+        os.unlink(temporary)
+
+
+def host_matches(host, hosts, want_sub):
+    host = host.lstrip(".").lower().rstrip(".")
+    return not hosts or any(host == target or want_sub and host.endswith("." + target)
+                            for target in hosts)
+
+
+def filter_records(records, hosts, want_sub, keep_expired):
+    now = time.time()
+    return [row for row in records if host_matches(row[0], hosts, want_sub)
+            and (keep_expired or not row[3] or row[3] >= now)]
+
+
+def imported_records(path):
+    """Read Cookie-Editor JSON or Netscape data without printing credentials."""
+    with open(path, encoding="utf-8-sig") as source:
+        raw = source.read()
+    rows = []
+    if raw.lstrip().startswith("["):
+        try:
+            cookies = json.loads(raw)
+            for cookie in cookies:
+                expiry = cookie.get("expirationDate", 0)
+                if not isinstance(cookie["domain"], str) or not isinstance(cookie["name"], str) \
+                        or not isinstance(cookie["value"], str) or not isinstance(cookie.get("path", "/"), str) \
+                        or not isinstance(cookie.get("secure", False), bool) \
+                        or not isinstance(expiry, (int, float)) or isinstance(expiry, bool) or expiry < 0:
+                    raise ValueError()
+                host = cookie["domain"]
+                if "hostOnly" in cookie:
+                    if not isinstance(cookie["hostOnly"], bool):
+                        raise ValueError()
+                    host = exported_cookie_host(host, not cookie["hostOnly"])
+                rows.append((host, cookie.get("path", "/"), cookie.get("secure", False),
+                             int(expiry), cookie["name"], cookie["value"]))
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            raise SessionError("некорректный JSON экспорта cookies; значения не выводятся") from None
+    else:
+        for line in raw.splitlines():
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            elif not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) != 7 or fields[1] not in ("TRUE", "FALSE") \
+                    or fields[3] not in ("TRUE", "FALSE") or not fields[4].isdigit():
+                raise SessionError("ожидается Netscape или Cookie-Editor JSON export; значения не выводятся")
+            host = exported_cookie_host(fields[0], fields[1] == "TRUE")
+            rows.append((host, fields[2], fields[3] == "TRUE", int(fields[4]), fields[5], fields[6]))
+    validate_records(rows)
+    return rows
+
+
+def exported_cookie_host(host, include_subdomains):
+    # Netscape's second column and Cookie-Editor's hostOnly flag are authoritative;
+    # a leading dot alone must never widen an explicitly host-only cookie.
+    host = host[1:] if host.startswith(".") else host
+    return "." + host if include_subdomains else host
+
+
+def validate_records(rows):
+    for host, path, secure, expiry, name, value in rows:
+        if not all(isinstance(part, str) for part in (host, path, name, value)) \
+                or not host.lstrip(".") or not name or not path.startswith("/") \
+                or any(any(char in part for char in "\t\r\n\0") for part in (host, path, name, value)):
+            raise SessionError("некорректная запись cookies; значения не выводятся")
+
+
+def collect(browser, hosts, want_sub, keep_expired, *, names_only=False):
+    """Возврат (записи, все_хосты). Записи: (host_key,path,secure,expires,name,value)."""
+    now = time.time()
+    out, allhosts = [], set()
+
+    def match(h):
+        h = h.lstrip(".")
+        if not host_matches(h, hosts, want_sub):
+            return False
+        allhosts.add(h)
+        return True
+
+    if browser == "firefox":
+        db = firefox_cookie_db()
+        if not db:
+            sys.exit("Firefox: профиль с cookies.sqlite не найден")
+        with cookie_snapshot(db) as con:
+            if names_only:
+                for (host,) in con.execute("select distinct host from moz_cookies"):
+                    match(host)
+                return [], allhosts
+            q = "select host,path,isSecure,expiry,name,value from moz_cookies"
+            for host, path, sec, exp, name, val in con.execute(q):
+                if not match(host):
+                    continue
+                if not keep_expired and exp and exp < now:
+                    continue
+                out.append((host, path or "/", bool(sec), int(exp or 0), name, val))
+        return out, allhosts
+
+    service, dbroot = CHROMIUM[browser]
+    db = chromium_cookie_db(dbroot)
+    if not db:
+        sys.exit(f"{browser}: база кук не найдена")
+    with cookie_snapshot(db) as con:
+        if names_only:
+            for (host,) in con.execute("select distinct host_key from cookies"):
+                match(host)
+            return [], allhosts
+        try:
+            row = con.execute("select value from meta where key='version'").fetchone()
+            strip32 = row is not None and int(row[0]) >= 24
+        except sqlite3.OperationalError:
+            strip32 = False
+        key = None
+        q = "select host_key,path,is_secure,expires_utc,name,value,encrypted_value from cookies"
+        for host, path, sec, exp, name, plaintext, enc in con.execute(q):
+            if not match(host):
+                continue
+            # A past Chromium timestamp remains expired, rather than becoming
+            # zero (which Netscape interprets as a live session cookie).
+            e = int(exp // 1_000_000 - 11_644_473_600) if exp else 0
+            if not keep_expired and exp and e < now:
+                continue
+            if enc:
+                if key is None:
+                    key = aes_key(service)
+                value = decrypt(enc, key, strip32, host)
+            else:
+                value = plaintext
+            out.append((host, path or "/", bool(sec), max(1, e) if exp else 0, name, value))
+    return out, allhosts
+
+
+def pick_browser(explicit):
+    if explicit:
+        if explicit not in CHROMIUM and explicit != "firefox":
+            sys.exit(f"неизвестный браузер: {explicit}")
+        return explicit
+    # авто: самый свежий Chromium по mtime базы, иначе firefox
+    best, bt = None, -1
+    for name, (_, root) in CHROMIUM.items():
+        db = chromium_cookie_db(root)
+        if db and os.path.getmtime(db) > bt:
+            best, bt = name, os.path.getmtime(db)
+    if best:
+        return best
+    if firefox_cookie_db():
+        return "firefox"
+    sys.exit("ни один браузер не найден (Chromium-профили и Firefox отсутствуют)")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--browser", choices=[*CHROMIUM, "firefox"])
+    source.add_argument("--from-export", metavar="FILE", help="Netscape или Cookie-Editor JSON из штатного UI")
+    keychain_mode = parser.add_mutually_exclusive_group()
+    keychain_mode.add_argument("--check-keychain", action="store_true", help="Яндекс: проверить доступ без UI")
+    keychain_mode.add_argument("--authorize-keychain", action="store_true", help="Яндекс: явно запросить системное разрешение macOS")
+    parser.add_argument("--bearer-auth", metavar="FILE", help="curl-config с Bearer-заголовком из localStorage")
+    parser.add_argument("--list", action="store_true", help="только хосты")
+    parser.add_argument("--sub", action="store_true", help="также поддомены")
+    parser.add_argument("--all", action="store_true", help="также истёкшие cookies")
+    parser.add_argument("paths", nargs="*", metavar="JAR_OR_HOST")
+    if len(sys.argv) == 1:
+        parser.print_help()
+        return
+    args = parser.parse_intermixed_args()
+    if args.check_keychain or args.authorize_keychain:
+        if args.from_export or args.bearer_auth or args.list or args.sub or args.all or args.paths or args.browser not in (None, "yandex"):
+            parser.error("режим Keychain предназначен только для Яндекса, без jar/хостов/экспорта")
+        try:
+            metadata = native_keychain_control(authorize=args.authorize_keychain)
+        except (SessionError, OSError, subprocess.TimeoutExpired) as error:
+            sys.exit(str(error) if isinstance(error, SessionError) else
+                     f"операция Keychain не завершена ({type(error).__name__}); UI Яндекса не использовался")
+        print(json.dumps(metadata))
+        return
+    do_list, want_sub, keep_expired = args.list, args.sub, args.all
+    jar = None if do_list or not args.paths else args.paths[0]
+    hosts = args.paths if do_list or args.bearer_auth else args.paths[1:]
+    hosts = tuple(host.lower().rstrip(".") for host in hosts)
+    if any(not host or any(char in host for char in "/:@\t\r\n ") or host.startswith(".") for host in hosts):
+        parser.error("укажите hostname без URL, порта или ведущей точки")
+    if args.bearer_auth:
+        if args.from_export or do_list or want_sub or keep_expired or len(hosts) != 1:
+            parser.error("--bearer-auth требует FILE и ровно один HOST, без cookie-режимов")
+        browser = pick_browser(args.browser)
+        if browser == "firefox":
+            sys.exit("Bearer-экспорт из LevelDB поддержан только для Chromium-браузеров")
+        try:
+            try:
+                token = read_bearer_token(CHROMIUM[browser][1], hosts[0])
+            except BearerTokenMissing:
+                token = refresh_bearer_token(browser, hosts[0])
+            write_bearer_config(args.bearer_auth, token)
+        except (SessionError, OSError, UnicodeError) as error:
+            if isinstance(error, SessionError):
+                sys.exit(str(error))
+            sys.exit(f"экспорт Bearer-авторизации не завершён ({type(error).__name__}); прежний curl-config сохранён")
+        print(f"[{browser}] Bearer-авторизация для {hosts[0]} -> {args.bearer_auth} (0600)")
+        return
+    if not do_list:
+        if jar is None:
+            sys.exit("не задан путь jar (см. --help)")
+        if not hosts:
+            sys.exit("для экспорта укажите хотя бы один хост (см. --help)")
+        if os.path.islink(jar):
+            sys.exit("jar не должен быть символической ссылкой")
+
+    try:
+        if args.from_export:
+            browser = "export"
+            recs = filter_records(imported_records(args.from_export), hosts, want_sub, keep_expired)
+            allhosts = {row[0].lstrip(".") for row in recs}
+        else:
+            browser = pick_browser(args.browser)
+            recs, allhosts = collect(browser, hosts, want_sub, keep_expired, names_only=do_list)
+        validate_records(recs)
+    except (SessionError, OSError, UnicodeError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        # Third-party tool output or malformed source values may contain secrets.
+        if isinstance(error, SessionError):
+            sys.exit(str(error))
+        sys.exit(f"экспорт cookies не завершён ({type(error).__name__}); исходный jar сохранён")
+
+    if do_list:
+        print(f"[{browser}] хостов в базе: {len(allhosts)}")
+        for h in sorted(allhosts):
+            print(f"  {h}")
+        return
+
+    if not recs:
+        sys.exit("подходящих действующих cookies нет; исходный jar сохранён. Это не проверка входа сайта.")
+
+    # Write privately before replacing the destination: this also avoids following
+    # a symlink introduced after validation and preserves the old jar on failure.
+    fd, tmp = tempfile.mkstemp(prefix=".browser-session-", suffix=".cookies",
+                               dir=os.path.dirname(os.path.abspath(jar)))
+    seen = set()
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("# Netscape HTTP Cookie File\n")
+            for host, path, sec, exp, name, val in recs:
+                dot = "TRUE" if host.startswith(".") else "FALSE"
+                f.write("\t".join([host, dot, path, "TRUE" if sec else "FALSE",
+                                   str(exp), name, val]) + "\n")
+                seen.add(host.lstrip("."))
+        os.replace(tmp, jar)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+    print(f"[{browser}] записано {len(recs)} кук для {len(seen)} хостов -> {jar} (0600)")
+    for h in sorted(seen):
+        print(f"  {h}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (SessionError, OSError) as error:
+        sys.exit(str(error) if isinstance(error, SessionError) else
+                 f"запись jar не завершена ({type(error).__name__}); исходный jar сохранён")

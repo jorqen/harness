@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Render and schema-check all top-level Flux/Kustomize environments."""
+import shutil
+import subprocess
+import sys
+import re
+from pathlib import Path
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    return 1
+
+
+def main():
+    root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    for tool in ("kustomize", "kubeconform", "yq"):
+        if shutil.which(tool) is None:
+            return fail("required tool is missing: " + tool)
+    configurations = sorted(
+        config
+        for category in ("apps", "infrastructure", "rbac", "crds")
+        for config in (root / category).glob("*/kustomization.yaml")
+    )
+    if not configurations:
+        return fail("no top-level kustomizations found under " + str(root))
+    cache = Path.home() / ".cache" / "kubeconform"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    failures = []
+    total_resources = 0
+    valid_resources = 0
+    for config in configurations:
+        relative = config.parent.relative_to(root)
+        rendered = subprocess.run(
+            ["kustomize", "build", str(config.parent)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        if rendered.returncode:
+            failures.append("{}: kustomize exit {}: {}".format(
+                relative, rendered.returncode,
+                rendered.stderr.decode(errors="replace")[-800:].strip(),
+            ))
+            continue
+        sanitized = subprocess.run(
+            ["yq", "eval", "del(.sops)", "-"],
+            input=rendered.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False,
+        )
+        if sanitized.returncode:
+            failures.append("{}: yq exit {}: {}".format(
+                relative, sanitized.returncode,
+                sanitized.stderr.decode(errors="replace")[-800:].strip(),
+            ))
+            continue
+        checked = subprocess.run(
+            [
+                "kubeconform", "-strict", "-cache", str(cache), "-summary",
+                "-schema-location", "default", "-schema-location",
+                "https://raw.githubusercontent.com/datreeio/CRDs-catalog/"
+                "main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json",
+                "-schema-location",
+                "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/"
+                "master/v1.19.11/{{.ResourceKind}}{{.KindSuffix}}.json",
+            ],
+            input=sanitized.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            check=False,
+        )
+        output = checked.stdout.decode(errors="replace")
+        if checked.returncode:
+            failures.append("{}: kubeconform exit {}: {}".format(
+                relative, checked.returncode,
+                output[-800:].strip(),
+            ))
+            continue
+        summary = re.search(
+            r"Summary: (\d+) resources? .* Valid: (\d+), Invalid: (\d+), "
+            r"Errors: (\d+), Skipped: (\d+)", output,
+        )
+        if not summary:
+            failures.append("{}: kubeconform returned no parseable summary".format(relative))
+            continue
+        total, valid, invalid, errors, skipped = map(int, summary.groups())
+        if valid != total or invalid or errors or skipped:
+            failures.append("{}: incomplete schema coverage: {}".format(
+                relative, summary.group(0),
+            ))
+            continue
+        total_resources += total
+        valid_resources += valid
+    if failures:
+        return fail("\n".join(failures))
+    print("kustomizations: {} rendered; {}/{} resources schema-valid; 0 skipped".format(
+        len(configurations), valid_resources, total_resources,
+    ))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
