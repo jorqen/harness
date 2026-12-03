@@ -2,9 +2,9 @@
 
 <!-- docs-index: recursive -->
 
-Канон этого Mac — `~/.agents`: полная копия живёт в приватном репозитории
-(harness-corp), публичное ядро экспортируется `bin/harness-publish`.
-Детали читаются по триггеру.
+Канон этого Mac — `~/.agents`: checkout приватного `harness-corp` (форк публичного
+`harness` + корп-оверлей; ядро вливается обратно после каждой публикации
+`bin/harness-publish`). Детали читаются по триггеру.
 
 - [Удалённые плагины](/Users/matvey/.agents/docs/clients/removed-plugins.md) — нулевые плагины Kimi Code и порядок возврата.
 
