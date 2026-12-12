@@ -1,0 +1,166 @@
+#!/opt/homebrew/bin/python3
+"""Install or check portable Kimi Code settings from config/kimi/."""
+import argparse
+import os
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+CANON_DIR = SOURCE_ROOT / "config" / "kimi"
+MANAGED_TABLES = ("tools", "experimental", "experimental.cli", "experimental.desktop")
+HOOK_MARKER = "/.kimi-code/hooks/"
+SCALAR_RE = re.compile(r"^builtin_product_skills\s*=")
+HEADER_RE = re.compile(r"^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$")
+
+
+def target_home():
+    return Path(os.environ.get("KIMI_CODE_HOME") or Path.home() / ".kimi-code")
+
+
+def load_canon():
+    system_md = (CANON_DIR / "SYSTEM.md").read_bytes()
+    config_text = (CANON_DIR / "config.toml").read_text(encoding="utf-8")
+    data = tomllib.loads(config_text)
+    for provider in data.get("providers", {}).values():
+        if provider.get("api_key"):
+            raise ValueError("canonical config/kimi/config.toml must not contain api_key")
+    managed = {
+        "scalar": "builtin_product_skills = false",
+        "tables": {name: extract_block(config_text, name) for name in MANAGED_TABLES},
+        "hooks": [
+            block for header, block in split_blocks(config_text)
+            if header == "hooks" and HOOK_MARKER in block
+        ],
+    }
+    return system_md, config_text, managed
+
+
+def split_blocks(text):
+    blocks = []
+    header = None
+    buf = []
+    for line in text.splitlines(keepends=True):
+        match = HEADER_RE.match(line)
+        if match:
+            if buf:
+                blocks.append((header, "".join(buf)))
+            header = match.group(1).strip()
+            buf = [line]
+        else:
+            buf.append(line)
+    if buf:
+        blocks.append((header, "".join(buf)))
+    return blocks
+
+
+def extract_block(text, name):
+    for header, block in split_blocks(text):
+        if header == name:
+            return block.strip() + "\n"
+    raise ValueError(f"missing canonical section [{name}]")
+
+
+def hook_name(block):
+    data = tomllib.loads(block)
+    command = data["hooks"][0].get("command", "")
+    return Path(command.split()[-1].replace("$HOME", "")).name if command else ""
+
+
+def render_merged(target_text, managed):
+    preamble = []
+    rest = []
+    hooks = []
+    canon_hooks = {hook_name(block): block for block in managed["hooks"]}
+    seen_hooks = set()
+    for header, block in split_blocks(target_text):
+        if header is None:
+            lines = block.splitlines(keepends=True)
+            replaced = False
+            out = []
+            for line in lines:
+                if SCALAR_RE.match(line):
+                    if not replaced:
+                        out.append(managed["scalar"] + "\n")
+                        replaced = True
+                else:
+                    out.append(line)
+            if not replaced:
+                out.append(managed["scalar"] + "\n")
+            preamble.append("".join(out))
+        elif header in MANAGED_TABLES:
+            continue
+        elif header == "hooks":
+            name = hook_name(block)
+            if name in canon_hooks:
+                if name not in seen_hooks:
+                    hooks.append(canon_hooks[name])
+                    seen_hooks.add(name)
+            else:
+                hooks.append(block)
+        else:
+            rest.append(block)
+
+    for name, block in canon_hooks.items():
+        if name not in seen_hooks:
+            hooks.append(block)
+
+    managed_tables = [managed["tables"][name] for name in MANAGED_TABLES]
+    if not preamble:
+        preamble = [managed["scalar"] + "\n"]
+    merged = "".join(preamble).rstrip() + "\n\n" + "\n".join(managed_tables)
+    if hooks:
+        merged += "\n" + "\n".join(hooks)
+    if rest:
+        merged += "\n" + "\n".join(rest)
+    merged = re.sub(r"\n{3,}", "\n\n", merged)
+    tomllib.loads(merged)
+    return merged
+
+
+def drifted(system_md, managed, home):
+    drift = []
+    target_system = home / "SYSTEM.md"
+    if not target_system.exists() or target_system.read_bytes() != system_md:
+        drift.append("SYSTEM.md")
+    target_config = home / "config.toml"
+    if not target_config.exists():
+        drift.append("config.toml")
+    else:
+        text = target_config.read_text(encoding="utf-8")
+        if render_merged(text, managed) != text:
+            drift.append("config.toml")
+    return drift
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true", help="report drift without writing")
+    mode.add_argument("--write", action="store_true", help="install managed Kimi settings")
+    parser.add_argument("--kimi-home", type=Path, default=target_home())
+    args = parser.parse_args(argv)
+    home = args.kimi_home.expanduser().resolve()
+    try:
+        system_md, _, managed = load_canon()
+        if args.write:
+            home.mkdir(parents=True, exist_ok=True)
+            config_path = home / "config.toml"
+            old_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+            merged = render_merged(old_text, managed)
+            (home / "SYSTEM.md").write_bytes(system_md)
+            config_path.write_text(merged, encoding="utf-8")
+            return 0
+        drift = drifted(system_md, managed, home)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as error:
+        print(f"sync-kimi-config: {error}", file=sys.stderr)
+        return 2
+    if drift:
+        print("Kimi settings out of date:", *drift, sep="\n", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

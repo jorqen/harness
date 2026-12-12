@@ -7,5 +7,5 @@
 
 - [Самопроверка](/Users/matvey/.agents/rules/quality/review/self-check.md) — прочитать собственный итоговый diff.
 - [Результаты проверок](/Users/matvey/.agents/rules/quality/review/results.md) — обосновать свойства изменения.
-- [Один reviewer](/Users/matvey/.agents/rules/quality/review/independent.md) — передать код независимому агенту приложения.
+- [Reviewer](/Users/matvey/.agents/rules/quality/review/independent.md) — свежий независимый агент на каждое ревью; ревьюеров может быть несколько.
 - [Повторный проход](/Users/matvey/.agents/rules/quality/review/follow-up.md) — закрыть подтверждённые находки.
