@@ -1,0 +1,29 @@
+{
+  "name": "Multi-Agent Harness",
+  "summary": {
+    "en": "Multi-agent development harness with scoped skills, role-based agents, lifecycle hooks and verification gates for Kimi Code and compatible clients.",
+    "ru": "Мультиагентный harness разработки: навыки по областям, ролевые агенты, хуки жизненного цикла и гейты проверки для Kimi Code."
+  },
+  "downloadLine": {
+    "en": "scoped skills, role-based agents, lifecycle hooks, verification gates and review",
+    "ru": "навыки по областям, ролевые агенты, хуки, гейты проверки и независимое ревью"
+  },
+  "highlights": [
+    {
+      "en": "Independent reviewer agents run in separate read-only contexts without edit tools and return confirmed findings for worker agents to resolve before delivery.",
+      "ru": "Независимые reviewer-агенты работают в отдельном read-only контексте без инструментов правки и возвращают подтверждённые находки исполнителям до сдачи."
+    },
+    {
+      "en": "Scoped skill activation per project directory and browser automation in isolated DOM sessions that close their tab without stealing human focus, keyboard or mouse.",
+      "ru": "Подключение навыков по области проекта и автоматизация браузера в изолированных DOM-сессиях с закрытием вкладки и без перехвата фокуса, клавиатуры и мыши человека."
+    }
+  ],
+  "stack": [
+    "Python",
+    "Bash",
+    "Kimi Code",
+    "MCP",
+    "Git",
+    "JSON"
+  ]
+}
