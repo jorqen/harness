@@ -2,11 +2,11 @@
   "name": "Multi-Agent Harness",
   "summary": {
     "en": "Multi-agent development harness with scoped skills, role-based agents, lifecycle hooks and verification gates for Kimi Code and compatible clients.",
-    "ru": "Мультиагентный harness разработки: навыки по областям, ролевые агенты, хуки жизненного цикла и гейты проверки для Kimi Code."
+    "ru": "Мультиагентный harness разработки: навыки по областям, ролевые агенты, хуки жизненного цикла и гейты проверки для Kimi Code и совместимых клиентов."
   },
   "downloadLine": {
-    "en": "scoped skills, role-based agents, hooks, verification gates and independent review",
-    "ru": "навыки по областям, ролевые агенты, хуки, гейты проверки и независимое ревью"
+    "en": "multi-agent coding workflow with role-based agents, hooks, verification gates and independent LLM review",
+    "ru": "мультиагентная разработка с ролевыми агентами, хуками, гейтами проверки и независимым LLM-ревью"
   },
   "highlights": [
     {
